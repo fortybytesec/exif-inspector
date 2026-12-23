@@ -1,0 +1,2 @@
+# Version tested with Python 3.12.16
+Pillow==13.0.0
