@@ -1,6 +1,6 @@
 # EXIF Inspector
 
-Version: 0.1.0
+Development version: 0.2.0 (unreleased; latest tagged release v0.1.0)
 
 A small, offline Python utility for examining selected metadata in your own
 photographs. It is an educational companion to FortyByte's OSINT series on
@@ -23,11 +23,12 @@ sensitive values. The screening does not guarantee anonymity.
 - Handles missing fields, common malformed values and unsupported files.
 - Uses read-only local file access, with no network or upload code.
 - Does not display the input file path in normal output or handled errors.
+- Optionally reports a complete, lowercase SHA-256 digest of the original
+  file bytes using `--sha256` (standard library only).
 
-Version 0.1.0 supports **JPEG and PNG** images, identified by file content.
+This utility supports **JPEG and PNG** images, identified by file content.
 Pillow is restricted to JPEG and PNG decoders.
-Other formats, including HEIC, RAW, TIFF and GIF, are outside this first
-version. For safety, files over 50 MiB and images over 40 million pixels
+Other formats, including HEIC, RAW, TIFF and GIF, remain unsupported. For safety, files over 50 MiB and images over 40 million pixels
 are rejected. PNG inspection concerns the initial image, not every frame
 of an animation.
 
@@ -72,11 +73,39 @@ it can be `.venv/bin/python`.
 
 ```bash
 python exif_inspector.py "my photo.jpg"
+python exif_inspector.py --sha256 "my photo.jpg"
 python exif_inspector.py --help
 ```
 
 Quote paths containing spaces. Only inspect files you own or have permission
 to examine. Keep personal images outside the project folder.
+
+Without `--sha256`, the original v0.1.0 metadata-only report is unchanged.
+With the flag, the report additionally contains `SHA-256: ` followed by 64
+lowercase hexadecimal characters, only after a successful JPEG/PNG inspection.
+The digest is calculated incrementally over every original file byte, not
+just EXIF metadata, decoded pixels or a re-encoded image. The existing 50 MiB
+and 40 megapixel limits, privacy filtering and exit codes still apply.
+
+A file digest can help compare exact byte sequences, but cannot establish
+whether an image is authentic, who created it, when it was taken or how it was
+edited. Matching hashes are strong evidence of byte identity, not a proof of
+provenance; changing metadata alone may change a file hash while decoded
+pixels are unchanged. A digest can also identify/link a known file; do not
+share personal digests without considering privacy.
+
+In hash mode the file is opened read-only once, checked as a regular file,
+read in chunks of at most 256 KiB, and captured in a bounded in-memory byte
+snapshot (up to 50 MiB of file content plus buffer/parser overhead). Pillow
+inspects those exact captured bytes, rather than rereading the file separately.
+Size, identity, mode, modification and change timestamps are checked against
+the opened descriptor and the pathname before and after acquisition and after
+inspection (access time is ignored). Detectable changes are rejected without
+partial metadata/hash output. This is not an atomic forensic snapshot: a
+concurrent modification may escape observation depending on filesystem and
+platform semantics, or occur after the final check. Use stable local files.
+The extra RAM is used only when the flag is selected; there is no temporary
+image file or network upload.
 
 ### Reproduce the educational demonstration
 
@@ -89,14 +118,31 @@ Post #002. Its camera labels, timestamp and exposure settings are synthetic.
 It was not captured using a real camera, and it is not the AI-generated
 coffee image from the post.
 
+The three bundled synthetic PNG files are original fixtures from FortyByte's
+image-integrity demonstration. Compare them locally:
+
+```bash
+python exif_inspector.py --sha256 examples/original.png
+python exif_inspector.py --sha256 examples/identical_copy.png
+python exif_inspector.py --sha256 examples/metadata_modified.png
+```
+
+The copy matches the original bytes and digest. The modified PNG contains an
+added `Comment=Demo` textual metadata chunk; the RGB pixels are unchanged,
+but the file bytes and SHA-256 differ. None of these is a personal photo.
+
 See [executed sample output and test results](TEST_RESULTS.md).
 
 ## How the code works
 
-1. `main()` uses Python's `argparse` module to accept one local filename.
+1. `main()` uses Python's `argparse` module to accept one local filename
+   and an optional `--sha256` flag.
 2. `inspect_photo()` checks the path and size, then opens the file in binary
    read-only mode (`rb`). Pillow identifies its format and decodes the image
-   to detect common forms of damage.
+   to detect common forms of damage. With the flag, `_inspect_with_sha256()`
+   hashes the original binary stream in bounded chunks via `hashlib.sha256()`,
+   and the in-memory snapshot is parsed by `_inspect_stream()`. File status
+   checks reject observable changes, before and after acquisition/validation.
 3. `getexif()` reads the EXIF mapping. Camera labels normally reside in the
    root image file directory (IFD); capture settings are usually in a nested
    EXIF directory. The program prefers the nested capture fields and falls
@@ -132,7 +178,18 @@ limits. Regression tests check coordinate-like values in camera model and
 manufacturer fields, email-like metadata, control characters, paths, and
 legitimate camera names. The included demonstration image is hashed before and after
 inspection to detect content changes. A separate regression test blocks Python
-socket audit events during sample inspection.
+socket audit events during sample inspection. Added regressions cover optional
+SHA-256, exact fixture digests, identical copies, metadata and pixel changes,
+complete-file reads including trailing bytes, bounded multi-chunk reads,
+file mutation, privacy-safe failures, unchanged input, and CLI compatibility;
+the original 24 tests are retained unchanged. For the optimization check:
+
+```bash
+python -O -m unittest discover -s tests -v
+```
+
+The verification report also ran the subprocess CLI tests with
+`PYTHONOPTIMIZE=1`.
 
 ## Privacy, ethics and limitations
 
@@ -145,7 +202,9 @@ socket audit events during sample inspection.
 - A camera clock may be wrong; this tool does not infer timezone or convert
   timestamps to UTC. Metadata may be edited, removed or fabricated.
 - The tool is not a forensic authenticator, metadata remover, location
-  finder, or replacement for a comprehensive privacy review.
+  finder, or replacement for a comprehensive privacy review. SHA-256 is an
+  opt-in byte fingerprint, not a verification of provenance or authenticity.
+  A file hash may remain identifying information. Keep it private when needed.
 - The selected camera text tags themselves can contain arbitrary text.
   Common decimal coordinate pairs, email-like strings, obvious paths and
   control/multiline text are withheld. Unusual formats of coordinates,
@@ -172,14 +231,24 @@ exif-inspector/
 ├── LICENSE
 ├── .gitignore
 ├── TEST_RESULTS.md
+├── CHANGELOG.md
 ├── examples/
-│   └── synthetic-exif-sample.jpg
+│   ├── synthetic-exif-sample.jpg
+│   ├── original.png
+│   ├── identical_copy.png
+│   └── metadata_modified.png
 └── tests/
-    └── test_exif_inspector.py
+    ├── test_exif_inspector.py
+    └── test_sha256.py
 ```
 
 ## References
 
+- [NIST FIPS 180-4 Secure Hash Standard](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
+- [Python 3.12 unittest](https://docs.python.org/3.12/library/unittest.html)
+- [Python 3.12 hashlib](https://docs.python.org/3.12/library/hashlib.html)
+- [Python 3.12 argparse](https://docs.python.org/3.12/library/argparse.html)
+- [Python 3.12 os.fstat](https://docs.python.org/3.12/library/os.html#os.fstat)
 - [Pillow Image and Exif reference](https://pillow.readthedocs.io/en/stable/reference/Image.html)
 - [Pillow EXIF tag names](https://pillow.readthedocs.io/en/stable/reference/ExifTags.html)
 - [Pillow Python support](https://pillow.readthedocs.io/en/stable/installation/python-support.html)
@@ -195,7 +264,7 @@ included sample, pinned dependency and test commands.
 ## Licence
 
 [MIT](LICENSE) covers the project's original code, documentation and owned
-synthetic example. It permits reuse and modification, including commercial
+synthetic examples. It permits reuse and modification, including commercial
 use, provided copyright and licence notices are retained; it disclaims
 warranties. Pillow and other third-party materials retain their own licences.
 

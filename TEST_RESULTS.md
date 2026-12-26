@@ -1,3 +1,79 @@
+# Executed verification — proposed v0.2.0 (unreleased)
+
+26 December 2026, IST. Actual local execution: Linux x86-64, CPython 3.12.16,
+Pillow 13.0.0. Synthetic files only. No new dependency, no public release,
+no hosted CI run, and no actual tests on Windows/macOS.
+
+## Observed test outcomes
+
+| Suite | Tests | Time | Result |
+| --- | ---: | ---: | --- |
+| Original v0.1.0 recovered commit | 24 | 8.455 s | PASS |
+| Proposed v0.2.0, normal interpreter | 45 (24 unchanged + 21 new) | 13.922 s | PASS |
+| Proposed v0.2.0, `-O` with `PYTHONOPTIMIZE=1` inherited by subprocesses | 45 | 42.739 s | PASS |
+| Deliberately wrong digest in disposable source copy | 1 selected regression | exit 1 | EXPECTED FAIL |
+| Exact original implementation restored in that disposable copy | 1 selected regression | 0.509 s | PASS |
+
+The wrong-digest negative control deliberately altered one digest character;
+the actual digest test rejected it. The original candidate source was not
+modified, and byte equality was verified after restoring the disposable copy.
+Actual console logs were recorded during local verification. The original test file,
+Pillow pin, JPEG fixture, licence and `.gitignore` remain byte-for-byte equal
+to commit `0e7a3dc40a97b0ac3d234c7bb5198cb95520a341` (v0.1.0).
+
+## Actual CLI sample output
+
+```text
+$ python exif_inspector.py --sha256 examples/original.png
+EXIF Inspector | Read-only report
+Format: PNG
+Camera manufacturer: Not recorded
+Camera model: Not recorded
+Recorded capture date: Not recorded
+Recorded capture time: Not recorded
+ISO: Not recorded
+Exposure: Not recorded
+Aperture: Not recorded
+EXIF GPS metadata: Not present
+SHA-256: 6d1a0a3d5e825f31909739540230310b77558d5eac8ce434c9eaa215ec88fdf4
+Recorded timestamps may be inaccurate; timezone is not inferred.
+GPS status is limited to the EXIF GPS tag, not all location metadata.
+Review camera text before sharing; filtering cannot guarantee anonymity.
+```
+
+The independent Linux `sha256sum` output before and after CLI inspection
+matched the CLI report and confirmed the fixtures were unchanged:
+
+| File | File bytes | Actual SHA-256 |
+| --- | ---: | --- |
+| synthetic-exif-sample.jpg | 11399 | `eb71d5e805fd64fd9ed1aa89956a8aeffcfb895d47e2ba43e508132e5b25bd7f` |
+| original.png | 177 | `6d1a0a3d5e825f31909739540230310b77558d5eac8ce434c9eaa215ec88fdf4` |
+| identical_copy.png | 177 | `6d1a0a3d5e825f31909739540230310b77558d5eac8ce434c9eaa215ec88fdf4` |
+| metadata_modified.png | 201 | `e83389f835784b0f34591bd3c204277b41759024e9f38cd25e6c9a9f2c786a43` |
+
+Every fixture's metadata-only stdout matched the baseline executable exactly;
+`cmp` confirmed the original PNG and copy are identical bytes. Unit tests
+confirmed that the metadata-only PNG has the same decoded RGB pixels and an
+added Comment text field, while the file digest differs. A temporary
+pixel-modified image was also verified to differ. Full-file digest checks
+included trailing bytes and a multi-chunk image; all reads were bounded.
+
+## Error handling and integrity regressions
+
+Tests cover missing/non-regular input, unsupported GIF, malformed/truncated
+JPEG, retained file/pixel caps, mocked permission denial and simulated read
+failure, change/size detection, simulated disappearing pathname during
+inspection, same-size timestamp changes, camera-text privacy, CLI help and
+argument errors, input equality after inspection, and absence of socket audit
+events for the hash inspection. Mocked failures are intentional, not claimed
+as an actual OS-level denial. No personal images or third-party services were
+used in testing. The digest and EXIF report refer to the same captured byte
+sequence; the snapshot is bounded but not an atomic forensic acquisition.
+An adversarial or otherwise undetectable concurrent modification may escape
+status checks. File digests cannot establish authenticity or provenance.
+
+## Original release record (preserved below)
+
 # Executed verification — v0.1.0
 
 Tested locally on 22 December 2026 (IST), using only synthetic images.
