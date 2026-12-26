@@ -4,6 +4,9 @@
 import argparse
 from datetime import datetime
 from fractions import Fraction
+import hashlib
+import io
+import os
 from pathlib import Path
 import re
 from numbers import Rational
@@ -18,6 +21,7 @@ from PIL import ExifTags, Image, UnidentifiedImageError
 SUPPORTED_FORMATS = ("JPEG", "PNG")
 MAX_FILE_BYTES = 50 * 1024 * 1024
 MAX_PIXELS = 40_000_000
+HASH_CHUNK_BYTES = 256 * 1024
 MISSING = "Not recorded"
 INVALID = "Unavailable (invalid metadata)"
 Tag = ExifTags.Base
@@ -108,8 +112,110 @@ def number_text(value, kind):
         return INVALID
 
 
-def inspect_photo(path):
-    """Return selected EXIF fields for a local JPEG or PNG."""
+def _inspect_stream(stream):
+    """Inspect a seekable binary stream; do not write to it."""
+    with Image.open(stream, formats=SUPPORTED_FORMATS) as image:
+        if image.format not in SUPPORTED_FORMATS:
+            raise InspectionError("Unsupported format. Choose JPEG or PNG.")
+        if image.width * image.height > MAX_PIXELS:
+            raise InspectionError("Image exceeds the 40 megapixel limit.")
+
+        # Loading detects common truncated/corrupt images. It does not
+        # save, re-encode, strip metadata or write to the source.
+        image.load()
+        exif = image.getexif()
+        nested = exif.get_ifd(ExifTags.IFD.Exif) if Tag.ExifOffset in exif else {}
+
+        def field(tag):
+            # Most capture tags live in the nested EXIF IFD. Some
+            # educational files and exporters put them in the root.
+            return nested.get(tag, exif.get(tag))
+
+        date, time = capture_time(field(Tag.DateTimeOriginal))
+        iso = field(Tag.ISOSpeedRatings)
+        if iso is None:
+            iso = field(Tag.ISOSpeed)
+
+        return {
+            "Format": image.format,
+            "Camera manufacturer": camera_text(exif.get(Tag.Make)),
+            "Camera model": camera_text(exif.get(Tag.Model)),
+            "Recorded capture date": date,
+            "Recorded capture time": time,
+            "ISO": number_text(iso, "iso"),
+            "Exposure": number_text(field(Tag.ExposureTime), "exposure"),
+            "Aperture": number_text(field(Tag.FNumber), "aperture"),
+            # Check for the GPS IFD tag only. Never read or display
+            # latitude, longitude, altitude or other GPS contents.
+            "EXIF GPS metadata": (
+                "Present (coordinates not displayed)"
+                if Tag.GPSInfo in exif else "Not present"
+            ),
+        }
+
+
+def _file_signature(details):
+    """Best-effort change detection; intentionally ignore access time."""
+    return (details.st_dev, details.st_ino, details.st_mode, details.st_size,
+            details.st_mtime_ns, details.st_ctime_ns)
+
+
+def _require_unchanged(stream, path, expected):
+    """Fail closed on detectable changes or path replacement."""
+    try:
+        actual = os.fstat(stream.fileno())
+        named = path.stat()
+    except FileNotFoundError:
+        raise InspectionError("Image changed during inspection; retry with a stable file.") from None
+    if (_file_signature(actual) != _file_signature(expected)
+            or _file_signature(named) != _file_signature(expected)):
+        raise InspectionError("Image changed during inspection; retry with a stable file.")
+
+
+def _inspect_with_sha256(path, initial):
+    """Hash bounded original bytes and inspect the exact captured byte sequence."""
+    # Nonblocking on platforms that support it prevents a FIFO substitution
+    # between the initial path check and opening it from hanging this mode.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags)
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream, io.BytesIO() as snapshot:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise InspectionError("Choose a regular local image file.")
+        if opened.st_size > MAX_FILE_BYTES:
+            raise InspectionError("File exceeds the 50 MiB inspection limit.")
+        _require_unchanged(stream, path, initial)
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            # At the limit read at most one extra byte to detect growth.
+            chunk = stream.read(min(HASH_CHUNK_BYTES, MAX_FILE_BYTES - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise InspectionError("File exceeds the 50 MiB inspection limit.")
+            if total > opened.st_size:
+                raise InspectionError("Image changed during inspection; retry with a stable file.")
+            digest.update(chunk)
+            snapshot.write(chunk)
+        if total != opened.st_size:
+            raise InspectionError("Image changed during inspection; retry with a stable file.")
+        _require_unchanged(stream, path, opened)
+        snapshot.seek(0)
+        report = _inspect_stream(snapshot)
+        _require_unchanged(stream, path, opened)
+        report["SHA-256"] = digest.hexdigest()
+        return report
+
+
+def inspect_photo(path, *, include_sha256=False):
+    """Return selected EXIF fields and optionally a complete file SHA-256."""
     try:
         # Do not accept special files like pipes or devices.
         path = Path(path)
@@ -123,46 +229,11 @@ def inspect_photo(path):
         # Treat them as inspection failures rather than printing raw details.
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            with path.open("rb") as stream, Image.open(
-                stream, formats=SUPPORTED_FORMATS
-            ) as image:
-                if image.format not in SUPPORTED_FORMATS:
-                    raise InspectionError("Unsupported format. Choose JPEG or PNG.")
-                if image.width * image.height > MAX_PIXELS:
-                    raise InspectionError("Image exceeds the 40 megapixel limit.")
-
-                # Loading detects common truncated/corrupt images. It does not
-                # save, re-encode, strip metadata or write to the source.
-                image.load()
-                exif = image.getexif()
-                nested = exif.get_ifd(ExifTags.IFD.Exif) if Tag.ExifOffset in exif else {}
-
-                def field(tag):
-                    # Most capture tags live in the nested EXIF IFD. Some
-                    # educational files and exporters put them in the root.
-                    return nested.get(tag, exif.get(tag))
-
-                date, time = capture_time(field(Tag.DateTimeOriginal))
-                iso = field(Tag.ISOSpeedRatings)
-                if iso is None:
-                    iso = field(Tag.ISOSpeed)
-
-                return {
-                    "Format": image.format,
-                    "Camera manufacturer": camera_text(exif.get(Tag.Make)),
-                    "Camera model": camera_text(exif.get(Tag.Model)),
-                    "Recorded capture date": date,
-                    "Recorded capture time": time,
-                    "ISO": number_text(iso, "iso"),
-                    "Exposure": number_text(field(Tag.ExposureTime), "exposure"),
-                    "Aperture": number_text(field(Tag.FNumber), "aperture"),
-                    # Check for the GPS IFD tag only. Never read or display
-                    # latitude, longitude, altitude or other GPS contents.
-                    "EXIF GPS metadata": (
-                        "Present (coordinates not displayed)"
-                        if Tag.GPSInfo in exif else "Not present"
-                    ),
-                }
+            if include_sha256:
+                return _inspect_with_sha256(path, details)
+            # Preserve the original default inspection path.
+            with path.open("rb") as stream:
+                return _inspect_stream(stream)
     except InspectionError:
         raise
     except FileNotFoundError:
@@ -197,9 +268,11 @@ def main(argv=None):
         ),
     )
     parser.add_argument("image", metavar="IMAGE", help="local JPEG or PNG file")
+    parser.add_argument("--sha256", action="store_true",
+                        help="also report the complete original-file SHA-256")
     args = parser.parse_args(argv)
     try:
-        result = inspect_photo(args.image)
+        result = inspect_photo(args.image, include_sha256=args.sha256)
     except InspectionError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
