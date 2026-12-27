@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -165,6 +166,62 @@ class SHA256Tests(unittest.TestCase):
         self.assertEqual(report['SHA-256'], self.digest(image_path))
         self.assertGreaterEqual(len(sizes), 4)  # includes bounded EOF probe
         self.assertTrue(all(0 < length <= inspector.HASH_CHUNK_BYTES for length in sizes))
+
+    def test_windows_path_and_handle_ctime_can_differ(self):
+        # CPython 3.12 exposes different ctime semantics on Windows.
+        # A synthetic pair makes this regression deterministic on every OS.
+        named = SimpleNamespace(st_dev=1, st_ino=2, st_mode=0o100666,
+                                st_size=177, st_mtime_ns=400,
+                                st_birthtime_ns=100, st_ctime_ns=100)
+        opened = SimpleNamespace(**{**vars(named), 'st_ctime_ns': 400})
+        stream = SimpleNamespace(fileno=lambda: 7)
+        path = SimpleNamespace(stat=lambda: named)
+        with patch.object(inspector.sys, 'platform', 'win32'), \
+             patch.object(inspector.os, 'fstat', return_value=opened):
+            inspector._require_unchanged(stream, path, named, opened)
+
+    def test_windows_still_rejects_detectable_changes(self):
+        named = SimpleNamespace(st_dev=1, st_ino=2, st_mode=0o100666,
+                                st_size=177, st_mtime_ns=400,
+                                st_birthtime_ns=100, st_ctime_ns=100)
+        opened = SimpleNamespace(**{**vars(named), 'st_ctime_ns': 400})
+        stream = SimpleNamespace(fileno=lambda: 7)
+        with patch.object(inspector.sys, 'platform', 'win32'):
+            # Both path and descriptor signatures must remain unchanged.
+            for source, baseline in [('path', named), ('handle', opened)]:
+                for field in ('st_dev', 'st_ino', 'st_mode', 'st_size',
+                              'st_mtime_ns', 'st_birthtime_ns', 'st_ctime_ns'):
+                    with self.subTest(source=source, field=field):
+                        changed = SimpleNamespace(**vars(baseline))
+                        setattr(changed, field, getattr(changed, field) + 1)
+                        current_named = changed if source == 'path' else named
+                        current_opened = changed if source == 'handle' else opened
+                        path = SimpleNamespace(stat=lambda: current_named)
+                        with patch.object(inspector.os, 'fstat', return_value=current_opened):
+                            with self.assertRaisesRegex(inspector.InspectionError, 'Image changed'):
+                                inspector._require_unchanged(stream, path, named, opened)
+            # Different identities are rejected even when both baselines
+            # individually stay stable; applies at the initial open too.
+            for field in ('st_dev', 'st_ino', 'st_mode', 'st_size',
+                          'st_mtime_ns', 'st_birthtime_ns'):
+                with self.subTest(cross_source=field):
+                    different = SimpleNamespace(**vars(opened))
+                    setattr(different, field, getattr(different, field) + 1)
+                    path = SimpleNamespace(stat=lambda: named)
+                    with patch.object(inspector.os, 'fstat', return_value=different):
+                        with self.assertRaisesRegex(inspector.InspectionError, 'Image changed'):
+                            inspector._require_unchanged(stream, path, named, different)
+
+    def test_posix_cross_source_ctime_mismatch_still_rejected(self):
+        named = SimpleNamespace(st_dev=1, st_ino=2, st_mode=0o100666,
+                                st_size=177, st_mtime_ns=400, st_ctime_ns=100)
+        opened = SimpleNamespace(**{**vars(named), 'st_ctime_ns': 400})
+        stream = SimpleNamespace(fileno=lambda: 7)
+        path = SimpleNamespace(stat=lambda: named)
+        with patch.object(inspector.sys, 'platform', 'linux'), \
+             patch.object(inspector.os, 'fstat', return_value=opened):
+            with self.assertRaisesRegex(inspector.InspectionError, 'Image changed'):
+                inspector._require_unchanged(stream, path, named, opened)
 
     def test_inputs_unchanged(self):
         for fixture in (JPEG, ORIGINAL, COPY, METADATA):
