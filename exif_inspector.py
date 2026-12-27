@@ -154,21 +154,31 @@ def _inspect_stream(stream):
         }
 
 
-def _file_signature(details):
+def _file_signature(details, *, cross_source=False):
     """Best-effort change detection; intentionally ignore access time."""
-    return (details.st_dev, details.st_ino, details.st_mode, details.st_size,
-            details.st_mtime_ns, details.st_ctime_ns)
+    signature = (details.st_dev, details.st_ino, details.st_mode,
+                 details.st_size, details.st_mtime_ns)
+    if sys.platform == "win32":
+        # On Windows CPython 3.12, path stat reports creation time as ctime
+        # while fstat can report change time. Compare birthtime across the
+        # two sources; still compare ctime within each source over time.
+        signature += (details.st_birthtime_ns,)
+        if cross_source:
+            return signature
+    return signature + (details.st_ctime_ns,)
 
 
-def _require_unchanged(stream, path, expected):
+def _require_unchanged(stream, path, expected_named, expected_opened):
     """Fail closed on detectable changes or path replacement."""
     try:
         actual = os.fstat(stream.fileno())
         named = path.stat()
     except FileNotFoundError:
         raise InspectionError("Image changed during inspection; retry with a stable file.") from None
-    if (_file_signature(actual) != _file_signature(expected)
-            or _file_signature(named) != _file_signature(expected)):
+    if (_file_signature(actual) != _file_signature(expected_opened)
+            or _file_signature(named) != _file_signature(expected_named)
+            or _file_signature(actual, cross_source=True)
+            != _file_signature(named, cross_source=True)):
         raise InspectionError("Image changed during inspection; retry with a stable file.")
 
 
@@ -189,7 +199,7 @@ def _inspect_with_sha256(path, initial):
             raise InspectionError("Choose a regular local image file.")
         if opened.st_size > MAX_FILE_BYTES:
             raise InspectionError("File exceeds the 50 MiB inspection limit.")
-        _require_unchanged(stream, path, initial)
+        _require_unchanged(stream, path, initial, opened)
         digest = hashlib.sha256()
         total = 0
         while True:
@@ -206,10 +216,10 @@ def _inspect_with_sha256(path, initial):
             snapshot.write(chunk)
         if total != opened.st_size:
             raise InspectionError("Image changed during inspection; retry with a stable file.")
-        _require_unchanged(stream, path, opened)
+        _require_unchanged(stream, path, initial, opened)
         snapshot.seek(0)
         report = _inspect_stream(snapshot)
-        _require_unchanged(stream, path, opened)
+        _require_unchanged(stream, path, initial, opened)
         report["SHA-256"] = digest.hexdigest()
         return report
 
